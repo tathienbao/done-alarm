@@ -21,7 +21,7 @@ send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, shutil, struct, subprocess, sys, time, wave
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 MAX_SECONDS = 60
 RATE = 44100
@@ -159,6 +159,8 @@ $b.SetBounds(150, 162, 160, 40)
 $b.Add_Click({ $f.Close() })
 $f.AcceptButton = $b; $f.CancelButton = $b
 $f.Controls.AddRange(@($l, $al, $num, $b))
+$b.TabIndex = 0; $num.TabIndex = 1
+$f.ActiveControl = $b
 
 # no auto-close: the sound stops after the ring limit, the popup stays
 $limit = New-Object System.Windows.Forms.Timer
@@ -172,8 +174,9 @@ $limit.Start()
 $t = New-Object System.Windows.Forms.Timer
 $t.Add_Tick({ $t.Stop(); $f.Close() })
 if ($num.Value -gt 0) { $t.Interval = [int]$num.Value * 1000; $t.Start() }
-$num.Add_Enter({ $t.Stop() })
+# only real input counts: the box can also get focus by itself when the popup opens
 $num.Add_MouseDown({ $t.Stop() })
+$num.Add_KeyDown({ $t.Stop() })
 $num.Add_ValueChanged({
     $t.Stop()
     [IO.File]::WriteAllText($cfg, '{"autoclose_seconds": ' + [int]$num.Value + '}')
