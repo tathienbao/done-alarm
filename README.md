@@ -32,6 +32,10 @@ make release; done-alarm
 The beeping stops after 20 seconds, the popup stays until you press the
 button, Enter or Esc. Dismissing it early stops the sound.
 
+```sh
+done-alarm --seconds 10 --auto-close    # beep 10 s, then close by itself
+```
+
 ## Settings
 
 Environment variables:
@@ -39,7 +43,8 @@ Environment variables:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DONE_ALARM_VOLUME` | `0.25` | Loudness, 0 to 1 |
-| `DONE_ALARM_SECONDS` | `20` | How long it beeps |
+| `DONE_ALARM_SECONDS` | `20` | How long it beeps (`--seconds N`) |
+| `DONE_ALARM_AUTOCLOSE` | `0` | `1` closes the popup when the beeping stops (`--auto-close`) |
 | `DONE_ALARM_FREQ` | `4096` | Pitch in Hz; try `2800` for a softer tone |
 | `DONE_ALARM_TITLE` | `Task finished` | Popup heading |
 | `DONE_ALARM_BUTTON` | `Dismiss` | Button label |

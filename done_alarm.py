@@ -8,12 +8,17 @@ stays until you dismiss it. Works on Windows, WSL, macOS and Linux.
     done-alarm "Build finished"    # custom message
     make && done-alarm
 
+Options:
+    --seconds N     beep for N seconds (default 20)
+    --auto-close    close the popup too when the beeping stops
+    --force         ring even if it rang a moment ago
+
 When stdin carries a JSON object with a "cwd" field (as many tool hooks
 send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, shutil, struct, subprocess, sys, time, wave
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 def env(name, default):
@@ -21,7 +26,8 @@ def env(name, default):
 
 
 VOLUME = max(0.0, min(1.0, float(env("VOLUME", "0.25"))))
-SECONDS = int(env("SECONDS", "20"))
+SECONDS = max(1, int(env("SECONDS", "20")))
+AUTOCLOSE = env("AUTOCLOSE", "0") == "1"
 FREQ = float(env("FREQ", "4096"))
 TITLE = env("TITLE", "Task finished")
 BUTTON = env("BUTTON", "Dismiss")
@@ -65,8 +71,8 @@ def is_wsl():
     return "microsoft" in platform.uname().release.lower() or bool(os.environ.get("WSL_DISTRO_NAME"))
 
 
-def detach(cmd):
-    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def detach(cmd, env_=None):
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env_)
     if os.name == "nt":
         kw["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
@@ -114,10 +120,11 @@ $b.Add_Click({ $f.Close() })
 $f.AcceptButton = $b; $f.CancelButton = $b
 $f.Controls.AddRange(@($l, $b))
 
-# the beeping stops after a while, the popup stays until dismissed
+# the beeping stops after a while; the popup stays until dismissed unless auto-close is on
+$autoClose = __AUTOCLOSE__
 $t = New-Object System.Windows.Forms.Timer
 $t.Interval = __SECONDS__ * 1000
-$t.Add_Tick({ $player.Stop(); $t.Stop() })
+$t.Add_Tick({ $player.Stop(); $t.Stop(); if ($autoClose) { $f.Close() } })
 $t.Start()
 $f.Add_Shown({ $f.Activate(); $b.Focus() })
 $f.Add_FormClosed({ $player.Stop() })
@@ -130,7 +137,8 @@ def ring_windows(wav, msg):
           .replace("__TITLE__", b64(TITLE))
           .replace("__BUTTON__", b64(BUTTON))
           .replace("__MSG__", b64(msg))
-          .replace("__SECONDS__", str(max(1, SECONDS))))
+          .replace("__AUTOCLOSE__", "$true" if AUTOCLOSE else "$false")
+          .replace("__SECONDS__", str(SECONDS)))
     encoded = base64.b64encode(ps.encode("utf-16-le")).decode()
     exe = shutil.which("powershell.exe") or shutil.which("powershell") \
         or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -138,16 +146,24 @@ def ring_windows(wav, msg):
             "-WindowStyle", "Hidden", "-STA", "-EncodedCommand", encoded])
 
 
-# The shell scripts below are constant; text and paths go in as positional
-# arguments ($1, $2, ...), so nothing user-supplied is ever parsed as shell code.
-LOOP = 'end=$((SECONDS+$1)); while [ $SECONDS -lt $end ]; do "$2" "$3"; done'
+# The shell scripts below are constant. Text and paths go in as positional
+# arguments and numbers as environment variables, so nothing user-supplied is
+# ever parsed as shell code.
+LOOP = 'end=$((SECONDS+DA_SEC)); while [ $SECONDS -lt $end ]; do "$1" "$2"; done'
+SCRIPT = (
+    '( %s ) & P=$!; shift 2; '
+    '%s & Q=$!; '
+    'if [ "$DA_AC" = 1 ]; then ( sleep "$DA_SEC"; kill $Q 2>/dev/null ) & fi; '
+    'wait $Q; '
+    '[ "$DA_WAIT" = 1 ] && wait $P; '  # popup that returns at once: let the sound finish
+    'pkill -P $P 2>/dev/null; kill $P 2>/dev/null; true')
 
 
-def run_with_sound(player, wav, popup, *popup_args):
-    loop = LOOP if player else "true"
-    script = f'( {loop} ) & P=$!; shift 3; {popup}; pkill -P $P; kill $P 2>/dev/null; true'
-    detach(["/bin/bash", "-c", script, "done-alarm",
-            str(max(1, SECONDS)), player or "true", wav, *popup_args])
+def run_with_sound(player, wav, popup, *popup_args, blocking=True):
+    script = SCRIPT % (LOOP if player else "true", popup)
+    env_ = dict(os.environ, DA_SEC=str(SECONDS), DA_AC="1" if AUTOCLOSE else "0",
+                DA_WAIT="0" if blocking else "1")
+    detach(["/bin/bash", "-c", script, "done-alarm", player or "true", wav, *popup_args], env_)
 
 
 def ring_macos(wav, msg):
@@ -166,10 +182,11 @@ def ring_linux(wav, msg):
         popup = 'kdialog --title done-alarm --sorry "$1"'
         args = (f"{TITLE}\n\n{msg}",)
     elif shutil.which("notify-send"):
-        popup = 'notify-send -u critical -- "$1" "$2"; wait'
+        popup = 'notify-send -u critical -- "$1" "$2"'
         args = (TITLE, msg)
+        return run_with_sound(player, wav, popup, *args, blocking=False)
     else:
-        popup, args = "wait", ()
+        return run_with_sound(player, wav, "true", blocking=False)
     run_with_sound(player, wav, popup, *args)
 
 
@@ -193,9 +210,20 @@ def main(argv):
     if env("MUTE", "0") == "1":
         return
 
+    global SECONDS, AUTOCLOSE
+    forced, args, it = False, [], iter(argv)
+    for a in it:
+        if a == "--force":
+            forced = True
+        elif a == "--auto-close":
+            AUTOCLOSE = True
+        elif a == "--seconds" or a.startswith("--seconds="):
+            value = a.split("=", 1)[1] if "=" in a else next(it, "")
+            SECONDS = max(1, int(value))
+        else:
+            args.append(a)
+
     os.makedirs(CACHE, exist_ok=True)
-    forced = "--force" in argv
-    args = [a for a in argv if not a.startswith("--")]
 
     # several triggers in a row should ring once
     stamp = os.path.join(CACHE, "last")
