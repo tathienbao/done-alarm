@@ -96,8 +96,10 @@ How the alarm ends:
 Setting auto-close:
 
 - **From the popup.** Windows and WSL: change the number next to "Auto-close
-  after"; 0 turns it off. macOS and Linux (zenity): press **Auto-close...** and
-  enter the number. The value is saved and used for the next alarms.
+  after"; 0 turns it off. Touching the number cancels the countdown of the
+  popup you are looking at, so it stays open until you dismiss it. macOS and
+  Linux (zenity): press **Auto-close...** and enter the number. The value is
+  saved and used from the next alarm on.
 - **From the command line:** `done-alarm --set-auto-close 10` saves 10 seconds;
   `done-alarm --set-auto-close 0` turns it off.
 - **For one run only:** `done-alarm --auto-close 10`.

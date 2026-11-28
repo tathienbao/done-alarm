@@ -21,7 +21,7 @@ send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, shutil, struct, subprocess, sys, time, wave
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 MAX_SECONDS = 60
 RATE = 44100
@@ -166,18 +166,18 @@ $limit.Interval = __LIMIT__ * 1000
 $limit.Add_Tick({ $limit.Stop(); $player.Stop() })
 $limit.Start()
 
-# auto-close: close N seconds after the alarm (or after the last change)
+# auto-close: close N seconds after the alarm. Touching the setting means
+# someone is here, so it cancels the countdown; the new value is saved for
+# the next alarms.
 $t = New-Object System.Windows.Forms.Timer
 $t.Add_Tick({ $t.Stop(); $f.Close() })
-function Arm {
-    $t.Stop()
-    if ($num.Value -gt 0) { $t.Interval = [int]$num.Value * 1000; $t.Start() }
-}
+if ($num.Value -gt 0) { $t.Interval = [int]$num.Value * 1000; $t.Start() }
+$num.Add_Enter({ $t.Stop() })
+$num.Add_MouseDown({ $t.Stop() })
 $num.Add_ValueChanged({
+    $t.Stop()
     [IO.File]::WriteAllText($cfg, '{"autoclose_seconds": ' + [int]$num.Value + '}')
-    Arm
 })
-Arm
 $f.Add_Shown({ $f.Activate(); $b.Focus() })
 $f.Add_FormClosed({ $player.Stop() })
 [void]$f.ShowDialog()
