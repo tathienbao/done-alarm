@@ -20,7 +20,7 @@ send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, re, shutil, struct, subprocess, sys, threading, time, wave
 
-__version__ = "2.0.1"
+__version__ = "2.0.2"
 
 DEFAULT_SECONDS = 5
 MAX_SECONDS = 60
@@ -48,7 +48,10 @@ STOP_LABEL = env("STOP_BUTTON", "Stop alarm")
 STOPPED_LABEL = env("STOPPED_TEXT", "Alarm stopped")
 CLOSE_LABEL = env("CLOSE_BUTTON", "Close")
 RING_LABEL = env("RING_LABEL", "Ring for (seconds, 0 = until stopped):")
-SAVED_HINT = env("SAVED_HINT", "Changes apply to the next alarms.")
+SAVED_HINT = env("SAVED_HINT", "Changes are saved at once and apply to the next alarms.")
+SAVED_TEXT = env("SAVED_TEXT", "Saved. Next alarms ring for {n}.")
+UNTIL_TEXT = env("UNTIL_TEXT", "until stopped")
+SAVE_FAILED = env("SAVE_FAILED_TEXT", "Could not save the setting.")
 SETTINGS_LABEL = env("SETTINGS_BUTTON", "Ring time...")
 
 CACHE = os.path.join(
@@ -225,7 +228,16 @@ $script:dirty = $false
 function Save {
     if (-not $script:dirty) { return }
     # reading Value also commits a number that is still being typed
-    [IO.File]::WriteAllText($cfg, '{"ring_seconds": ' + [int]$num.Value + '}')
+    $v = [int]$num.Value
+    try {
+        [IO.File]::WriteAllText($cfg, '{"ring_seconds": ' + $v + '}')
+        $n = if ($v -eq 0) { D '__UNTIL__' } else { "$v s" }
+        $hint.Text = (D '__SAVEDTEXT__').Replace('{n}', $n)
+        $hint.ForeColor = [System.Drawing.Color]::FromArgb(110, 200, 120)
+    } catch {
+        $hint.Text = D '__SAVEFAILED__'
+        $hint.ForeColor = [System.Drawing.Color]::FromArgb(235, 90, 90)
+    }
 }
 
 $stop.Add_Click({ Silence })
@@ -265,6 +277,9 @@ def ring_windows(wav, msg, cfg, seconds, saved):
           .replace("__MSG__", b64(msg))
           .replace("__RINGLABEL__", b64(RING_LABEL))
           .replace("__HINT__", b64(SAVED_HINT))
+          .replace("__SAVEDTEXT__", b64(SAVED_TEXT))
+          .replace("__UNTIL__", b64(UNTIL_TEXT))
+          .replace("__SAVEFAILED__", b64(SAVE_FAILED))
           .replace("__STOPPED__", b64(STOPPED_LABEL))
           .replace("__STOP__", b64(STOP_LABEL))
           .replace("__CLOSE__", b64(CLOSE_LABEL))

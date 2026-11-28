@@ -93,7 +93,7 @@ tail --pid=12345 -f /dev/null; done-alarm "Process 12345 ended"   # Linux/WSL: w
 |---|---|
 | **Stop alarm** | Silences this alarm. The window stays open. |
 | **Close** (or Esc) | Silences and closes the window. |
-| **Ring for (seconds)** | How long the next alarms ring: 1 to 60, or 0 = until you stop it (at most 5 minutes). Default 5. Saved as soon as you change it. It never changes the alarm that is ringing now. |
+| **Ring for (seconds)** | How long the next alarms ring: 1 to 60, or 0 = until you stop it (at most 5 minutes). Default 5. Saved as soon as you change it, with no save button: the line below turns green and reads "Saved. Next alarms ring for N s." It never changes the alarm that is ringing now. |
 
 When the ring time runs out the sound stops and the window stays, so you can
 still read it and change the setting. A new alarm replaces the previous window
@@ -134,7 +134,10 @@ done-alarm --seconds 20        # this alarm only
 | `DONE_ALARM_STOPPED_TEXT` | `Alarm stopped` | |
 | `DONE_ALARM_CLOSE_BUTTON` | `Close` | |
 | `DONE_ALARM_RING_LABEL` | `Ring for (seconds, 0 = until stopped):` | |
-| `DONE_ALARM_SAVED_HINT` | `Changes apply to the next alarms.` | |
+| `DONE_ALARM_SAVED_HINT` | `Changes are saved at once and apply to the next alarms.` | |
+| `DONE_ALARM_SAVED_TEXT` | `Saved. Next alarms ring for {n}.` | |
+| `DONE_ALARM_UNTIL_TEXT` | `until stopped` | |
+| `DONE_ALARM_SAVE_FAILED_TEXT` | `Could not save the setting.` | |
 | `DONE_ALARM_SETTINGS_BUTTON` | `Ring time...` | macOS and Linux only |
 
 The ring time is not an environment variable on purpose: it is set in the
