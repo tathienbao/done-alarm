@@ -139,7 +139,8 @@ class PosixScriptTests(Base):
         env = dict(self.capture.env, PATH=self.bin + os.pathsep + os.environ["PATH"],
                    TICKS=self.log, **extra_env)
         start = time.time()
-        subprocess.run(cmd, env=env, cwd=self.workdir, timeout=30, stderr=subprocess.DEVNULL)
+        r = subprocess.run(cmd, env=env, cwd=self.workdir, timeout=30, stderr=subprocess.PIPE, text=True)
+        self.stderr = r.stderr  # shown when an assertion fails
         return time.time() - start
 
     def ticks(self):
@@ -155,7 +156,7 @@ class PosixScriptTests(Base):
         da.ring_linux("/x.wav", "m", 1, 5)
         took = self.run_captured()
         self.assertGreaterEqual(took, 2.5)                       # popup kept it alive
-        self.assertTrue(2 <= self.ticks() <= 8, self.ticks())    # sound ran about 1 s
+        self.assertTrue(2 <= self.ticks() <= 8, (self.ticks(), self.stderr))  # sound ran about 1 s
         before = self.ticks()
         time.sleep(0.6)
         self.assertEqual(self.ticks(), before)                   # nothing left playing
@@ -174,7 +175,7 @@ class PosixScriptTests(Base):
         self.only("zenity")
         da.ring_linux("/x.wav", "m", 1, 5)
         self.run_captured()
-        self.assertGreaterEqual(self.ticks(), 3)
+        self.assertGreaterEqual(self.ticks(), 3, self.stderr)
 
     def test_linux_picker_input(self):
         self.fake("zenity", 'case "$*" in *--scale*) printf "%s" "$PICK" ;; *) echo "$DA_SETTINGS"; exit 1 ;; esac')
@@ -209,21 +210,16 @@ class PosixScriptTests(Base):
 
     @unittest.skipUnless(shutil.which("osacompile"), "macOS only")
     def test_applescript_compiles(self):
-        da.ring_macos("/x.wav", "m", 1, 5)
-        script = self.capture.cmd[2]
-        checked = 0
-        for part in script.split("osascript ")[1:]:
-            words = shlex.split(part.split(">")[0].split(")")[0] if "display dialog" not in part
-                                else part.split("); n=")[0])
-            lines = [words[i + 1] for i, w in enumerate(words) if w == "-e" and i + 1 < len(words)]
+        for lines in (da.MAC_ALERT, da.MAC_PICKER):
             args = ["osacompile", "-o", os.path.join(self.tmp, "check.scpt")]
             for line in lines:
                 args += ["-e", line]
             r = subprocess.run(args, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr + "\n" + "\n".join(lines))
-            checked += 1
-        self.assertEqual(checked, 2)  # the alert and the ring-time dialog
 
+    def test_osascript_command_keeps_lines_intact(self):
+        words = shlex.split(da.osascript(da.MAC_ALERT, '"$1"'))
+        self.assertEqual([words[i + 1] for i, w in enumerate(words) if w == "-e"], da.MAC_ALERT)
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,9 +18,9 @@ Options:
 When stdin carries a JSON object with a "cwd" field (as many tool hooks
 send), the folder name is shown in the popup.
 """
-import base64, json, math, os, platform, re, shutil, struct, subprocess, sys, threading, time, wave
+import base64, json, math, os, platform, re, shlex, shutil, struct, subprocess, sys, threading, time, wave
 
-__version__ = "2.0.3"
+__version__ = "2.0.4"
 
 DEFAULT_SECONDS = 5
 MAX_SECONDS = 60
@@ -304,7 +304,7 @@ SCRIPT = (
     'shift 2; '
     '%s >"$out"; rc=$?; '
     # a popup that returns at once, or failed to open (no display): let the sound finish
-    'if [ "$DA_WAIT" = 1 ] || [ $rc -gt 1 ]; then wait $P; fi; '
+    'if [ "$DA_WAIT" = 1 ] || [ $rc -gt 1 ]; then while kill -0 $P 2>/dev/null; do sleep 0.2; done; fi; '
     # freeze the loop first so it cannot start another player while we stop it
     'kill -STOP $P 2>/dev/null; pkill -P $P 2>/dev/null; kill -KILL $P 2>/dev/null; '
     # the settings button asks for a new ring time and saves it
@@ -331,14 +331,29 @@ def run_with_sound(player, wav, seconds, saved, popup, *popup_args, blocking=Tru
     detach(["/bin/bash", "-c", script, "done-alarm", player, wav, *popup_args], env_)
 
 
+# AppleScript run by osascript; the text comes in through argv, never as code
+MAC_ALERT = [
+    "on run argv",
+    "activate",
+    "display alert (item 1 of argv) message (item 2 of argv) as critical "
+    "buttons {item 4 of argv, item 3 of argv} default button 2",
+    "end run",
+]
+MAC_PICKER = [
+    "on run argv",
+    "activate",
+    "text returned of (display dialog (item 1 of argv) default answer (item 2 of argv))",
+    "end run",
+]
+
+
+def osascript(lines, args):
+    return "osascript " + " ".join("-e " + shlex.quote(line) for line in lines) + " " + args
+
+
 def ring_macos(wav, msg, seconds, saved):
-    popup = ('osascript -e "on run argv" -e "activate" '
-             '-e "display alert (item 1 of argv) message (item 2 of argv) as critical '
-             'buttons {item 4 of argv, item 3 of argv} default button 2" -e "end run" '
-             '"$1" "$2" "$3" "$4"')
-    picker = ('osascript -e "on run argv" -e "activate" '
-              '-e "text returned of (display dialog (item 1 of argv) default answer (item 2 of argv))" '
-              '-e "end run" "$DA_PROMPT" "$DA_SAVED"')
+    popup = osascript(MAC_ALERT, '"$1" "$2" "$3" "$4"')
+    picker = osascript(MAC_PICKER, '"$DA_PROMPT" "$DA_SAVED"')
     run_with_sound("afplay", wav, seconds, saved, popup, TITLE, msg, CLOSE_LABEL, SETTINGS_LABEL,
                    picker=picker, settings=SETTINGS_LABEL)
 
