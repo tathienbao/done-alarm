@@ -20,7 +20,7 @@ send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, re, shutil, struct, subprocess, sys, threading, time, wave
 
-__version__ = "2.0.2"
+__version__ = "2.0.3"
 
 DEFAULT_SECONDS = 5
 MAX_SECONDS = 60
@@ -102,7 +102,8 @@ def make_wav(path):
     for _ in range(4):
         tone(55)
         silence(65)
-    silence(1000 - 4 * 120)
+    # pad to exactly one second, so the loop keeps a steady rhythm
+    frames.extend(b"\x00\x00" * (RATE - len(frames) // 2))
     tmp = f"{path}.{os.getpid()}.tmp"  # write aside, then rename: never a half-written file
     with wave.open(tmp, "wb") as w:
         w.setnchannels(1)
@@ -439,7 +440,9 @@ def main(argv):
         name = folder_name(read_stdin_cwd() or os.getcwd())[:MAX_MESSAGE]
         msg = f"{name}  -  {time.strftime('%H:%M')}"
 
-    wav = os.path.join(CACHE, f"beep_{int(FREQ)}_{int(VOLUME * 100)}.wav")
+    # bump the "v" number whenever make_wav changes: caches (also the copy in
+    # the Windows temp folder) are keyed by this name
+    wav = os.path.join(CACHE, f"beep_v2_{int(FREQ)}_{int(VOLUME * 100)}.wav")
     if not os.path.exists(wav):
         make_wav(wav)
 

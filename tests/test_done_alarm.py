@@ -1,0 +1,229 @@
+"""Tests for done_alarm.py. Standard library only: python -m unittest discover -s tests -v
+
+The popups themselves need a desktop, so the platform scripts are checked
+without one: the PowerShell script is parsed, the AppleScript is compiled,
+and the bash script runs for real with fake popup and player commands.
+"""
+import base64, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest, wave
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import done_alarm as da  # noqa: E402
+
+LQ, RQ = "\N{LEFT DOUBLE QUOTATION MARK}", "\N{RIGHT DOUBLE QUOTATION MARK}"
+NASTY = 'x"; touch PWNED; "$(touch PWNED2)`touch PWNED3` ' + LQ + "; calc; " + RQ + " & R&D"
+
+
+class Capture:
+    def __init__(self):
+        self.cmd, self.env = None, None
+
+    def __call__(self, cmd, env_=None):
+        self.cmd, self.env = list(cmd), env_
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._config = da.CONFIG
+        da.CONFIG = os.path.join(self.tmp, "cfg", "config.json")
+        self.addCleanup(setattr, da, "CONFIG", self._config)
+        self._detach = da.detach
+        self.capture = Capture()
+        da.detach = self.capture
+        self.addCleanup(setattr, da, "detach", self._detach)
+
+
+class CoreTests(Base):
+    def test_default_ring_time_is_5(self):
+        self.assertEqual(da.load_seconds(), 5)
+
+    def test_save_and_load(self):
+        da.save_seconds(12)
+        self.assertEqual(da.load_seconds(), 12)
+        with open(da.CONFIG) as fh:
+            self.assertEqual(json.load(fh), {"ring_seconds": 12})
+
+    def test_clamp(self):
+        self.assertEqual(da.clamp(999), 60)
+        self.assertEqual(da.clamp(-3), 0)
+
+    def test_broken_config_falls_back_to_default(self):
+        os.makedirs(os.path.dirname(da.CONFIG))
+        for content in ['{"ring_seconds": 1e999}', "not json", "{}", '{"ring_seconds": "x"}', "[]"]:
+            with open(da.CONFIG, "w") as fh:
+                fh.write(content)
+            self.assertEqual(da.load_seconds(), 5, content)
+
+    def test_folder_name(self):
+        self.assertEqual(da.folder_name("/home/me/proj/"), "proj")
+        self.assertEqual(da.folder_name("C:\\Users\\me\\proj"), "proj")
+
+    def test_cli_set_seconds(self):
+        self.assertEqual(da.main(["--set-seconds", "7"]), 0)
+        self.assertEqual(da.load_seconds(), 7)
+        self.assertEqual(da.main(["--set-seconds=0"]), 0)
+        self.assertEqual(da.load_seconds(), 0)
+
+    def test_cli_rejects_bad_numbers(self):
+        for bad in ["abc", "1.5", "-1", "\N{SUPERSCRIPT TWO}", ""]:
+            self.assertEqual(da.main(["--seconds", bad]), 2, bad)
+
+    def test_wav_is_one_second(self):
+        path = os.path.join(self.tmp, "b.wav")
+        da.make_wav(path)
+        with wave.open(path) as w:
+            self.assertEqual(w.getnframes(), da.RATE)
+
+
+def find_powershell():
+    return shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+
+
+class WindowsScriptTests(Base):
+    def script(self, msg="hello", seconds=5, saved=5):
+        da.ring_windows("C:\\tmp\\beep.wav", msg, "C:\\tmp\\config.json", seconds, saved)
+        return base64.b64decode(self.capture.cmd[-1]).decode("utf-16-le")
+
+    def test_all_placeholders_filled(self):
+        self.assertNotRegex(self.script(), r"__[A-Z]+__")
+
+    def test_user_text_never_in_source(self):
+        ps = self.script(msg=NASTY)
+        for piece in ("PWNED", "calc", LQ, "R&D"):
+            self.assertNotIn(piece, ps)
+
+    def test_zero_means_ring_limit(self):
+        self.assertIn("$ring.Interval = %d * 1000" % da.RING_LIMIT, self.script(seconds=0))
+
+    @unittest.skipUnless(find_powershell(), "no PowerShell")
+    def test_script_parses(self):
+        path = os.path.join(self.tmp, "alarm.ps1")
+        with open(path, "w", encoding="utf-8-sig") as fh:
+            fh.write(self.script(msg=NASTY))
+        check = ("$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
+                 "$env:PSFILE, [ref]$null, [ref]$e); $e | ForEach-Object { $_.Message }; exit $e.Count")
+        r = subprocess.run([find_powershell(), "-NoProfile", "-Command", check],
+                           env=dict(os.environ, PSFILE=path), capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+@unittest.skipIf(os.name == "nt", "bash script runs on macOS and Linux")
+class PosixScriptTests(Base):
+    """Runs the real bash script (with /bin/bash, so bash 3.2 on macOS) against fakes."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        self.log = os.path.join(self.tmp, "ticks.log")
+        self.fake("fakeplay", 'echo tick >> "$TICKS"; sleep 0.2')
+        self.workdir = os.path.join(self.tmp, "work")
+        os.makedirs(self.workdir)
+        self._which = da.shutil.which
+        self.addCleanup(setattr, da.shutil, "which", self._which)
+
+    def fake(self, name, body):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as fh:
+            fh.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(path, 0o755)
+
+    def only(self, *names):
+        da.shutil.which = lambda p: os.path.join(self.bin, p) if p in names else None
+
+    def run_captured(self, **extra_env):
+        cmd = self.capture.cmd
+        cmd[4] = os.path.join(self.bin, "fakeplay")
+        env = dict(self.capture.env, PATH=self.bin + os.pathsep + os.environ["PATH"],
+                   TICKS=self.log, **extra_env)
+        start = time.time()
+        subprocess.run(cmd, env=env, cwd=self.workdir, timeout=30, stderr=subprocess.DEVNULL)
+        return time.time() - start
+
+    def ticks(self):
+        try:
+            with open(self.log) as fh:
+                return len(fh.read().split())
+        except OSError:
+            return 0
+
+    def test_sound_stops_after_ring_time_while_popup_stays(self):
+        self.fake("zenity", "sleep 3")
+        self.only("zenity")
+        da.ring_linux("/x.wav", "m", 1, 5)
+        took = self.run_captured()
+        self.assertGreaterEqual(took, 2.5)                       # popup kept it alive
+        self.assertTrue(2 <= self.ticks() <= 8, self.ticks())    # sound ran about 1 s
+        before = self.ticks()
+        time.sleep(0.6)
+        self.assertEqual(self.ticks(), before)                   # nothing left playing
+
+    def test_closing_popup_stops_sound(self):
+        self.fake("zenity", "sleep 0.5")
+        self.only("zenity")
+        da.ring_linux("/x.wav", "m", 30, 5)
+        self.assertLess(self.run_captured(), 5)
+        before = self.ticks()
+        time.sleep(0.6)
+        self.assertEqual(self.ticks(), before)
+
+    def test_failed_popup_keeps_the_sound(self):
+        self.fake("zenity", "exit 255")  # e.g. no display
+        self.only("zenity")
+        da.ring_linux("/x.wav", "m", 1, 5)
+        self.run_captured()
+        self.assertGreaterEqual(self.ticks(), 3)
+
+    def test_linux_picker_input(self):
+        self.fake("zenity", 'case "$*" in *--scale*) printf "%s" "$PICK" ;; *) echo "$DA_SETTINGS"; exit 1 ;; esac')
+        self.only("zenity")
+        cases = {"08": 8, " 12 ": 12, "0": 0, "1.5": None, "abc": None, "99": None}
+        for pick, expected in cases.items():
+            if os.path.exists(da.CONFIG):
+                os.remove(da.CONFIG)
+            da.ring_linux("/x.wav", "m", 1, 5)
+            self.run_captured(PICK=pick)
+            saved = da.load_seconds() if os.path.exists(da.CONFIG) else None
+            self.assertEqual(saved, expected, repr(pick))
+
+    def test_macos_flow_with_fakes(self):
+        self.fake("osascript",
+                  'case "$*" in *"display dialog"*) printf "%s" "$PICK" ;; '
+                  '*) echo "button returned:$DA_SETTINGS" ;; esac')
+        da.ring_macos("/x.wav", "m", 1, 5)
+        self.run_captured(PICK="09")
+        self.assertEqual(da.load_seconds(), 9)
+
+    def test_no_shell_injection(self):
+        out = os.path.join(self.tmp, "args.txt")
+        self.fake("zenity", 'printf "%s\\n" "$@" > "$ARGS_OUT"')
+        self.only("zenity")
+        da.ring_linux("/x.wav", NASTY, 1, 5)
+        self.run_captured(ARGS_OUT=out)
+        for name in ("PWNED", "PWNED2", "PWNED3"):
+            self.assertFalse(os.path.exists(os.path.join(self.workdir, name)), name)
+        with open(out) as fh:
+            self.assertIn(NASTY, fh.read())  # arrived as plain text
+
+    @unittest.skipUnless(shutil.which("osacompile"), "macOS only")
+    def test_applescript_compiles(self):
+        da.ring_macos("/x.wav", "m", 1, 5)
+        script = self.capture.cmd[2]
+        checked = 0
+        for part in script.split("osascript ")[1:]:
+            words = shlex.split(part.split(">")[0].split(")")[0] if "display dialog" not in part
+                                else part.split("); n=")[0])
+            lines = [words[i + 1] for i, w in enumerate(words) if w == "-e" and i + 1 < len(words)]
+            args = ["osacompile", "-o", os.path.join(self.tmp, "check.scpt")]
+            for line in lines:
+                args += ["-e", line]
+            r = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + "\n" + "\n".join(lines))
+            checked += 1
+        self.assertEqual(checked, 2)  # the alert and the ring-time dialog
+
+
+if __name__ == "__main__":
+    unittest.main()

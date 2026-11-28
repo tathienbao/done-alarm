@@ -166,6 +166,17 @@ often run without your shell's PATH.
 | Linux: sound but no popup | Install `zenity` |
 | Too loud or too shrill | `DONE_ALARM_VOLUME=0.15`, `DONE_ALARM_FREQ=2800` |
 
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The popups need a desktop, so the tests check the platform scripts without
+one: the PowerShell script is parsed, the AppleScript is compiled (on macOS),
+and the bash script runs for real against fake popup and player commands.
+GitHub Actions runs them on Ubuntu, macOS and Windows for every push.
+
 ## Uninstall
 
 ```sh

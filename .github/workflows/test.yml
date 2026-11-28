@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bash version (macOS ships 3.2)
+        if: runner.os != 'Windows'
+        run: /bin/bash --version | head -1
+      - name: Unit and script tests
+        run: python -m unittest discover -s tests -v
+      - name: CLI smoke test
+        shell: bash
+        run: |
+          python done_alarm.py --version
+          python done_alarm.py --help > /dev/null
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg"
+          python done_alarm.py --set-seconds 7
+          grep -q '"ring_seconds": 7' "$XDG_CONFIG_HOME/done-alarm/config.json"
+          if python done_alarm.py --seconds abc; then exit 1; fi
