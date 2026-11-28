@@ -8,8 +8,10 @@ window.
 
 - Windows, WSL, macOS and Linux
 - One Python 3 file, standard library only
-- Rings for up to 5 minutes, then goes quiet and leaves the popup open
-- Optional auto-close (1 to 60 seconds), set from the popup and remembered
+- Rings for 5 seconds by default, then goes quiet; the popup stays until you close it
+- Separate **Stop alarm** and **Close** buttons, so you can silence it and still
+  change settings
+- Ring time (0 to 60 seconds) set from the popup and remembered for the next alarms
 - Returns immediately; the alarm runs in the background
 
 ## Requirements
@@ -85,34 +87,36 @@ npm test && done-alarm "Tests passed" || done-alarm --force "Tests FAILED"
 tail --pid=12345 -f /dev/null; done-alarm "Process 12345 ended"   # Linux/WSL: wait for a running process
 ```
 
-How the alarm ends:
+### The popup
 
-- **Default (auto-close off):** it rings for up to 5 minutes, then the sound
-  stops and the popup stays until you press the button, Enter or Esc.
-  Dismissing it earlier stops the sound at once.
-- **Auto-close on (1 to 60 s):** after that many seconds the sound stops and the
-  popup closes by itself.
+| Control | What it does |
+|---|---|
+| **Stop alarm** | Silences this alarm. The window stays open. |
+| **Close** (or Esc) | Silences and closes the window. |
+| **Ring for (seconds)** | How long the next alarms ring: 1 to 60, or 0 = until you stop it (at most 5 minutes). Default 5. Saved as soon as you change it. It never changes the alarm that is ringing now. |
 
-Setting auto-close:
+When the ring time runs out the sound stops and the window stays, so you can
+still read it and change the setting. A new alarm replaces the previous window
+(Windows and WSL), so windows do not pile up.
 
-- **From the popup.** Windows and WSL: change the number next to "Auto-close
-  after"; 0 turns it off. Touching the number cancels the countdown of the
-  popup you are looking at, so it stays open until you dismiss it. macOS and
-  Linux (zenity): press **Auto-close...** and enter the number. The value is
-  saved and used from the next alarm on.
-- **From the command line:** `done-alarm --set-auto-close 10` saves 10 seconds;
-  `done-alarm --set-auto-close 0` turns it off.
-- **For one run only:** `done-alarm --auto-close 10`.
+On macOS and Linux the popup is a system dialog with **Close** and
+**Ring time...**; the second one stops the sound and asks for the new number.
 
-The saved value lives in `~/.config/done-alarm/config.json`
-(`%APPDATA%\done-alarm\config.json` on Windows).
+The setting is stored in `~/.config/done-alarm/config.json`
+(`%APPDATA%\done-alarm\config.json` on Windows). From the command line:
+
+```sh
+done-alarm --set-seconds 10    # save 10 seconds for the next alarms
+done-alarm --set-seconds 0     # ring until stopped (max 5 minutes)
+done-alarm --seconds 20        # this alarm only
+```
 
 ### Options
 
 | Option | Meaning |
 |---|---|
-| `--auto-close N` | Close after N seconds this time (0 = off, max 60) |
-| `--set-auto-close N` | Save N as the default and exit |
+| `--seconds N` | Ring for N seconds this time (0 to 60; 0 = until stopped) |
+| `--set-seconds N` | Save N as the ring time and exit |
 | `--force` | Ring even if it rang less than 15 seconds ago |
 | `--version`, `--help` | |
 
@@ -122,14 +126,19 @@ The saved value lives in `~/.config/done-alarm/config.json`
 |---|---|---|
 | `DONE_ALARM_VOLUME` | `0.25` | Loudness, 0 to 1 |
 | `DONE_ALARM_FREQ` | `4096` | Pitch in Hz; try `2800` for a softer tone |
-| `DONE_ALARM_RING_LIMIT` | `300` | Seconds it rings when auto-close is off |
-| `DONE_ALARM_AUTOCLOSE` | unset | Seconds, 0 to 60; when set it overrides the saved value |
+| `DONE_ALARM_RING_LIMIT` | `300` | Seconds it rings when the ring time is 0 |
 | `DONE_ALARM_DEBOUNCE` | `15` | Seconds in which repeated calls ring only once |
-| `DONE_ALARM_TITLE` | `Task finished` | Popup heading |
-| `DONE_ALARM_BUTTON` | `Dismiss` | Dismiss button label |
-| `DONE_ALARM_AUTOCLOSE_LABEL` | `Auto-close after (seconds, 0 = off):` | Auto-close label and prompt |
-| `DONE_ALARM_SETTINGS_BUTTON` | `Auto-close...` | Settings button label (macOS, Linux) |
 | `DONE_ALARM_MUTE` | `0` | `1` silences it completely |
+| `DONE_ALARM_TITLE` | `Task finished` | Popup heading |
+| `DONE_ALARM_STOP_BUTTON` | `Stop alarm` | Button labels and texts, for translating the popup |
+| `DONE_ALARM_STOPPED_TEXT` | `Alarm stopped` | |
+| `DONE_ALARM_CLOSE_BUTTON` | `Close` | |
+| `DONE_ALARM_RING_LABEL` | `Ring for (seconds, 0 = until stopped):` | |
+| `DONE_ALARM_SAVED_HINT` | `Changes apply to the next alarms.` | |
+| `DONE_ALARM_SETTINGS_BUTTON` | `Ring time...` | macOS and Linux only |
+
+The ring time is not an environment variable on purpose: it is set in the
+popup or with `--set-seconds`, and nothing silently overrides it.
 
 ## Use as a hook
 

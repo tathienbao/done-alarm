@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
 """done-alarm: a wristwatch-style alarm for when a long task finishes.
 
-Plays a 4 kHz "beep-beep-beep-beep" and opens an always-on-top popup. By
-default it rings for up to 5 minutes, then goes quiet and leaves the popup
-open, like a phone alarm. The popup lets you set an auto-close time (1 to 60
-seconds) instead, which is remembered for the next alarms.
-Works on Windows, WSL, macOS and Linux.
+Plays a 4 kHz "beep-beep-beep-beep" and opens an always-on-top popup.
+The alarm rings for a set time (5 seconds by default) and then goes quiet;
+the popup stays until you close it, so you can change the ring time for the
+next alarms. Works on Windows, WSL, macOS and Linux.
 
     done-alarm                       # ring with the default message
     done-alarm "Build finished"      # custom message
     make && done-alarm
 
 Options:
-    --auto-close N       close after N seconds this time (0 = ring up to 5 minutes)
-    --set-auto-close N   save N as the default and exit
-    --force              ring even if it rang a moment ago
+    --seconds N       ring for N seconds this time (0 = until stopped, max 5 min)
+    --set-seconds N   save N as the ring time for the next alarms and exit
+    --force           ring even if it rang a moment ago
 
 When stdin carries a JSON object with a "cwd" field (as many tool hooks
 send), the folder name is shown in the popup.
 """
-import base64, json, math, os, platform, shutil, struct, subprocess, sys, time, wave
+import base64, json, math, os, platform, re, shutil, struct, subprocess, sys, threading, time, wave
 
-__version__ = "1.2.2"
+__version__ = "2.0.1"
 
+DEFAULT_SECONDS = 5
 MAX_SECONDS = 60
 RATE = 44100
 
@@ -31,14 +31,25 @@ def env(name, default):
     return os.environ.get("DONE_ALARM_" + name, default)
 
 
-VOLUME = max(0.0, min(1.0, float(env("VOLUME", "0.25"))))
-FREQ = float(env("FREQ", "4096"))
+def env_number(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, float(env(name, default))))
+    except ValueError:
+        return float(default)
+
+
+VOLUME = env_number("VOLUME", "0.25", 0.0, 1.0)
+FREQ = env_number("FREQ", "4096", 200, 12000)
+RING_LIMIT = int(env_number("RING_LIMIT", "300", 1, 3600))  # cap for "0 = until stopped"
+DEBOUNCE = env_number("DEBOUNCE", "15", 0, 3600)
+MAX_MESSAGE = 300  # keeps the PowerShell command line well under its length limit
 TITLE = env("TITLE", "Task finished")
-BUTTON = env("BUTTON", "Dismiss")
-AUTOCLOSE_LABEL = env("AUTOCLOSE_LABEL", "Auto-close after (seconds, 0 = off):")
-SETTINGS_BUTTON = env("SETTINGS_BUTTON", "Auto-close...")
-DEBOUNCE = float(env("DEBOUNCE", "15"))
-RING_LIMIT = max(1, int(env("RING_LIMIT", "300")))  # with no auto-close: stop the sound after 5 min
+STOP_LABEL = env("STOP_BUTTON", "Stop alarm")
+STOPPED_LABEL = env("STOPPED_TEXT", "Alarm stopped")
+CLOSE_LABEL = env("CLOSE_BUTTON", "Close")
+RING_LABEL = env("RING_LABEL", "Ring for (seconds, 0 = until stopped):")
+SAVED_HINT = env("SAVED_HINT", "Changes apply to the next alarms.")
+SETTINGS_LABEL = env("SETTINGS_BUTTON", "Ring time...")
 
 CACHE = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.cache"),
@@ -55,15 +66,17 @@ def clamp(value):
 def load_seconds():
     try:
         with open(CONFIG, encoding="utf-8") as fh:
-            return clamp(json.load(fh).get("autoclose_seconds", 0))
-    except (OSError, ValueError, TypeError, AttributeError):
-        return 0
+            return clamp(json.load(fh)["ring_seconds"])
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return DEFAULT_SECONDS
 
 
 def save_seconds(n):
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "w", encoding="utf-8") as fh:
-        json.dump({"autoclose_seconds": clamp(n)}, fh)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"ring_seconds": clamp(n)}, fh)
+    os.replace(tmp, CONFIG)
 
 
 def make_wav(path):
@@ -87,11 +100,13 @@ def make_wav(path):
         tone(55)
         silence(65)
     silence(1000 - 4 * 120)
-    with wave.open(path, "wb") as w:
+    tmp = f"{path}.{os.getpid()}.tmp"  # write aside, then rename: never a half-written file
+    with wave.open(tmp, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(RATE)
         w.writeframes(bytes(frames))
+    os.replace(tmp, path)
 
 
 def is_wsl():
@@ -116,9 +131,33 @@ $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 # all text arrives base64-encoded, so it is never parsed as PowerShell source
 function D([string]$s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
-$wav = Join-Path $env:TEMP 'done-alarm.wav'
-Copy-Item -LiteralPath (D '__WAV__') -Destination $wav -Force
 $cfg = D '__CFG__'
+$wav = Join-Path $env:TEMP ('done-alarm-' + [IO.Path]::GetFileName((D '__WAV__')))
+if (-not (Test-Path -LiteralPath $wav)) { Copy-Item -LiteralPath (D '__WAV__') -Destination $wav -Force }
+
+# one popup at a time: a newer alarm writes its id here and older popups close.
+# Shared read/write access, so a popup reading the file never blocks a new one writing it.
+$me = [guid]::NewGuid().ToString()
+$current = Join-Path $env:TEMP 'done-alarm.current'
+function Open-Id($mode, $access) {
+    New-Object IO.FileStream($current, $mode, $access, [IO.FileShare]'ReadWrite, Delete')
+}
+for ($i = 0; $i -lt 20; $i++) {
+    try {
+        $fs = Open-Id 'Create' 'Write'
+        $bytes = [Text.Encoding]::ASCII.GetBytes($me)
+        $fs.Write($bytes, 0, $bytes.Length); $fs.Close()
+        break
+    } catch { Start-Sleep -Milliseconds 50 }
+}
+function Read-Id {
+    try {
+        $fs = Open-Id 'Open' 'Read'
+        $sr = New-Object IO.StreamReader($fs); $id = $sr.ReadToEnd(); $sr.Close()
+        $id.Trim()
+    } catch { '' }
+}
+
 $player = New-Object System.Media.SoundPlayer $wav
 $player.PlayLooping()
 
@@ -128,75 +167,110 @@ $f.TopMost = $true
 $f.StartPosition = 'CenterScreen'
 $f.FormBorderStyle = 'FixedDialog'
 $f.MinimizeBox = $false; $f.MaximizeBox = $false
-$f.ClientSize = New-Object System.Drawing.Size(460, 220)
+$f.ClientSize = New-Object System.Drawing.Size(460, 230)
 $f.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 27)
+$font = New-Object System.Drawing.Font('Segoe UI', 10)
 
 $l = New-Object System.Windows.Forms.Label
 $l.Text = (D '__TITLE__') + "`n`n" + (D '__MSG__')
 $l.ForeColor = [System.Drawing.Color]::White
 $l.Font = New-Object System.Drawing.Font('Segoe UI', 12)
-$l.SetBounds(20, 15, 420, 95)
+$l.UseMnemonic = $false  # show '&' as typed
+$l.SetBounds(20, 15, 420, 85)
 
-$al = New-Object System.Windows.Forms.Label
-$al.Text = D '__ACLABEL__'
-$al.ForeColor = [System.Drawing.Color]::FromArgb(200, 200, 205)
-$al.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-$al.SetBounds(20, 124, 330, 24)
+$rl = New-Object System.Windows.Forms.Label
+$rl.Text = D '__RINGLABEL__'
+$rl.ForeColor = [System.Drawing.Color]::FromArgb(220, 220, 225)
+$rl.Font = $font
+$rl.UseMnemonic = $false
+$rl.SetBounds(20, 110, 330, 24)
 
 $num = New-Object System.Windows.Forms.NumericUpDown
 $num.Minimum = 0; $num.Maximum = __MAX__
-$num.Value = __SECONDS__
-$num.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-$num.SetBounds(360, 121, 80, 26)
+$num.Value = __SAVED__
+$num.Font = $font
+$num.SetBounds(360, 107, 80, 26)
 
-$b = New-Object System.Windows.Forms.Button
-$b.Text = D '__BUTTON__'
-$b.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
-$b.BackColor = [System.Drawing.Color]::FromArgb(196, 52, 52)
-$b.ForeColor = [System.Drawing.Color]::White
-$b.FlatStyle = 'Flat'
-$b.SetBounds(150, 162, 160, 40)
-$b.Add_Click({ $f.Close() })
-$f.AcceptButton = $b; $f.CancelButton = $b
-$f.Controls.AddRange(@($l, $al, $num, $b))
-$b.TabIndex = 0; $num.TabIndex = 1
-$f.ActiveControl = $b
+$hint = New-Object System.Windows.Forms.Label
+$hint.Text = D '__HINT__'
+$hint.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 150)
+$hint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$hint.UseMnemonic = $false
+$hint.SetBounds(20, 136, 420, 20)
 
-# no auto-close: the sound stops after the ring limit, the popup stays
-$limit = New-Object System.Windows.Forms.Timer
-$limit.Interval = __LIMIT__ * 1000
-$limit.Add_Tick({ $limit.Stop(); $player.Stop() })
-$limit.Start()
+function New-Btn($text, $x, $r, $g, $b) {
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = $text
+    $btn.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $btn.BackColor = [System.Drawing.Color]::FromArgb($r, $g, $b)
+    $btn.ForeColor = [System.Drawing.Color]::White
+    $btn.FlatStyle = 'Flat'
+    $btn.UseMnemonic = $false
+    $btn.SetBounds($x, 172, 200, 42)
+    $btn
+}
+$stop = New-Btn (D '__STOP__') 20 196 52 52
+$close = New-Btn (D '__CLOSE__') 240 63 63 70
 
-# auto-close: close N seconds after the alarm. Touching the setting means
-# someone is here, so it cancels the countdown; the new value is saved for
-# the next alarms.
-$t = New-Object System.Windows.Forms.Timer
-$t.Add_Tick({ $t.Stop(); $f.Close() })
-if ($num.Value -gt 0) { $t.Interval = [int]$num.Value * 1000; $t.Start() }
-# only real input counts: the box can also get focus by itself when the popup opens
-$num.Add_MouseDown({ $t.Stop() })
-$num.Add_KeyDown({ $t.Stop() })
-$num.Add_ValueChanged({
-    $t.Stop()
-    [IO.File]::WriteAllText($cfg, '{"autoclose_seconds": ' + [int]$num.Value + '}')
+function Silence {
+    $player.Stop()
+    $ring.Stop()
+    $stop.Enabled = $false
+    $stop.Text = D '__STOPPED__'
+    $stop.BackColor = [System.Drawing.Color]::FromArgb(63, 63, 70)
+}
+# save only what the user changed in this popup, so closing an old popup
+# never overwrites a newer setting
+$script:dirty = $false
+function Save {
+    if (-not $script:dirty) { return }
+    # reading Value also commits a number that is still being typed
+    [IO.File]::WriteAllText($cfg, '{"ring_seconds": ' + [int]$num.Value + '}')
+}
+
+$stop.Add_Click({ Silence })
+$close.Add_Click({ $f.Close() })
+# no AcceptButton: Enter in the number box must only commit the number
+$f.CancelButton = $close
+$f.Controls.AddRange(@($l, $rl, $num, $hint, $stop, $close))
+$stop.TabIndex = 0; $close.TabIndex = 1; $num.TabIndex = 2
+$f.ActiveControl = $stop
+
+# how long this alarm rings; changing the number only affects the next alarms
+$ring = New-Object System.Windows.Forms.Timer
+$ring.Interval = __SECONDS__ * 1000
+$ring.Add_Tick({ Silence })
+$ring.Start()
+
+$watch = New-Object System.Windows.Forms.Timer
+$watch.Interval = 500
+$watch.Add_Tick({
+    $now = Read-Id
+    if ($now -and $now -ne $me) { $f.Close() }
 })
-$f.Add_Shown({ $f.Activate(); $b.Focus() })
-$f.Add_FormClosed({ $player.Stop() })
+$watch.Start()
+
+$num.Add_ValueChanged({ $script:dirty = $true; Save })
+$num.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.SuppressKeyPress = $true } })
+$f.Add_Shown({ $f.Activate() })
+$f.Add_FormClosing({ $player.Stop(); Save })
 [void]$f.ShowDialog()
 '''
 
 
-def ring_windows(wav, msg, cfg, seconds):
+def ring_windows(wav, msg, cfg, seconds, saved):
     ps = (PS_TEMPLATE.replace("__WAV__", b64(wav))
           .replace("__CFG__", b64(cfg))
           .replace("__TITLE__", b64(TITLE))
-          .replace("__BUTTON__", b64(BUTTON))
           .replace("__MSG__", b64(msg))
-          .replace("__ACLABEL__", b64(AUTOCLOSE_LABEL))
+          .replace("__RINGLABEL__", b64(RING_LABEL))
+          .replace("__HINT__", b64(SAVED_HINT))
+          .replace("__STOPPED__", b64(STOPPED_LABEL))
+          .replace("__STOP__", b64(STOP_LABEL))
+          .replace("__CLOSE__", b64(CLOSE_LABEL))
           .replace("__MAX__", str(MAX_SECONDS))
-          .replace("__LIMIT__", str(RING_LIMIT))
-          .replace("__SECONDS__", str(clamp(seconds))))
+          .replace("__SAVED__", str(clamp(saved)))
+          .replace("__SECONDS__", str(seconds or RING_LIMIT)))
     encoded = base64.b64encode(ps.encode("utf-16-le")).decode()
     exe = shutil.which("powershell.exe") or shutil.which("powershell") \
         or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -206,103 +280,131 @@ def ring_windows(wav, msg, cfg, seconds):
 
 # The shell script below is constant. Text and paths go in as positional
 # arguments or environment variables, so nothing user-supplied is ever parsed
-# as shell code. DA_SEC = 0: no auto-close, the sound stops after DA_LIMIT
-# seconds and the popup stays.
+# as shell code. The sound runs in the background for DA_SEC seconds while the
+# popup waits in the foreground; closing the popup stops the sound.
 SCRIPT = (
     'out=$(mktemp); '
-    '( if [ "$DA_SEC" -gt 0 ]; then end=$((SECONDS+DA_SEC)); else end=$((SECONDS+DA_LIMIT)); fi; '
-    '  while [ $SECONDS -lt $end ]; do "$1" "$2"; done ) & P=$!; '
+    '( end=$((SECONDS+DA_SEC)); while [ $SECONDS -lt $end ]; do "$1" "$2"; done ) & P=$!; '
     'shift 2; '
-    '%s >"$out" & Q=$!; '
-    'if [ "$DA_SEC" -gt 0 ]; then ( sleep "$DA_SEC"; kill $Q 2>/dev/null ) & fi; '
-    'wait $Q; '
-    '[ "$DA_WAIT" = 1 ] && wait $P; '  # popup that returns at once: let the sound finish
-    'pkill -P $P 2>/dev/null; kill $P 2>/dev/null; '
-    # the settings button asks for a new auto-close time and saves it
+    '%s >"$out"; rc=$?; '
+    # a popup that returns at once, or failed to open (no display): let the sound finish
+    'if [ "$DA_WAIT" = 1 ] || [ $rc -gt 1 ]; then wait $P; fi; '
+    # freeze the loop first so it cannot start another player while we stop it
+    'kill -STOP $P 2>/dev/null; pkill -P $P 2>/dev/null; kill -KILL $P 2>/dev/null; '
+    # the settings button asks for a new ring time and saves it
     'if [ -n "$DA_SETTINGS" ] && grep -qF -- "$DA_SETTINGS" "$out"; then '
-    '  n=$(%s); n=$(printf %%s "$n" | tr -cd 0-9); '
-    '  if [ -n "$n" ] && [ "$n" -le %d ]; then '
-    '    mkdir -p "$(dirname "$DA_CFG")" && printf \'{"autoclose_seconds": %%d}\\n\' "$n" >"$DA_CFG"; '
+    '  n=$(%s); n=$(printf %%s "$n" | tr -d "[:space:]"); '
+    # whole numbers only ("1.5" is rejected, not read as 15); 10# keeps "08" from being octal
+    '  case "$n" in ""|*[!0-9]*) n="" ;; esac; '
+    '  if [ -n "$n" ] && [ ${#n} -le 3 ] && [ $((10#$n)) -le %d ]; then '
+    '    mkdir -p "$(dirname "$DA_CFG")" && printf \'{"ring_seconds": %%d}\\n\' "$((10#$n))" >"$DA_CFG"; '
     '  fi; '
     'fi; '
     'rm -f "$out"; true')
 
 
-def run_with_sound(player, wav, seconds, popup, *popup_args, blocking=True, picker="true", settings=""):
+def run_with_sound(player, wav, seconds, saved, popup, *popup_args, blocking=True, picker="true", settings=""):
+    if not blocking and seconds == 0:
+        seconds = MAX_SECONDS  # nothing to press, so don't ring for minutes
     if not player:
         player, wav = "sleep", "1"
     script = SCRIPT % (popup, picker, MAX_SECONDS)
-    env_ = dict(os.environ, DA_SEC=str(seconds), DA_LIMIT=str(RING_LIMIT), DA_WAIT="0" if blocking else "1",
-                DA_CFG=CONFIG, DA_SETTINGS=settings, DA_PROMPT=AUTOCLOSE_LABEL)
+    env_ = dict(os.environ, DA_SEC=str(seconds or RING_LIMIT), DA_SAVED=str(saved),
+                DA_WAIT="0" if blocking else "1", DA_CFG=CONFIG, DA_SETTINGS=settings,
+                DA_PROMPT=RING_LABEL)
     detach(["/bin/bash", "-c", script, "done-alarm", player, wav, *popup_args], env_)
 
 
-def ring_macos(wav, msg, seconds):
-    popup = ('osascript -e "on run argv" '
+def ring_macos(wav, msg, seconds, saved):
+    popup = ('osascript -e "on run argv" -e "activate" '
              '-e "display alert (item 1 of argv) message (item 2 of argv) as critical '
              'buttons {item 4 of argv, item 3 of argv} default button 2" -e "end run" '
              '"$1" "$2" "$3" "$4"')
-    picker = ('osascript -e "on run argv" '
+    picker = ('osascript -e "on run argv" -e "activate" '
               '-e "text returned of (display dialog (item 1 of argv) default answer (item 2 of argv))" '
-              '-e "end run" "$DA_PROMPT" "$DA_SEC"')
-    run_with_sound("afplay", wav, seconds, popup, TITLE, msg, BUTTON, SETTINGS_BUTTON,
-                   picker=picker, settings=SETTINGS_BUTTON)
+              '-e "end run" "$DA_PROMPT" "$DA_SAVED"')
+    run_with_sound("afplay", wav, seconds, saved, popup, TITLE, msg, CLOSE_LABEL, SETTINGS_LABEL,
+                   picker=picker, settings=SETTINGS_LABEL)
 
 
-def ring_linux(wav, msg, seconds):
+def ring_linux(wav, msg, seconds, saved):
     player = next((p for p in ("paplay", "pw-play", "aplay") if shutil.which(p)), None)
     text = f"{TITLE}\n\n{msg}"
     if shutil.which("zenity"):
         popup = ('zenity --warning --no-markup --title=done-alarm --text="$1" '
                  '--ok-label="$2" --extra-button="$3"')
         picker = ('zenity --scale --title=done-alarm --text="$DA_PROMPT" '
-                  f'--min-value=0 --max-value={MAX_SECONDS} --value="$DA_SEC"')
-        return run_with_sound(player, wav, seconds, popup, text, BUTTON, SETTINGS_BUTTON,
-                              picker=picker, settings=SETTINGS_BUTTON)
+                  f'--min-value=0 --max-value={MAX_SECONDS} --value="$DA_SAVED"')
+        return run_with_sound(player, wav, seconds, saved, popup, text, CLOSE_LABEL, SETTINGS_LABEL,
+                              picker=picker, settings=SETTINGS_LABEL)
     if shutil.which("kdialog"):
-        return run_with_sound(player, wav, seconds, 'kdialog --title done-alarm --sorry "$1"', text)
+        return run_with_sound(player, wav, seconds, saved, 'kdialog --title done-alarm --sorry "$1"', text)
     if shutil.which("notify-send"):
-        return run_with_sound(player, wav, seconds, 'notify-send -u critical -- "$1" "$2"',
+        return run_with_sound(player, wav, seconds, saved, 'notify-send -u critical -- "$1" "$2"',
                               TITLE, msg, blocking=False)
-    run_with_sound(player, wav, seconds, "true", blocking=False)
+    run_with_sound(player, wav, seconds, saved, "true", blocking=False)
 
 
 def read_stdin_cwd():
+    """Hooks pipe a JSON event in. Never wait long: stdin may be an idle or open pipe."""
     if sys.stdin is None or sys.stdin.isatty():
         return None
+    box = []
+
+    def reader():
+        try:
+            box.append(sys.stdin.read())
+        except (OSError, ValueError):
+            pass
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+    worker.join(1.0)
+    if not box:
+        return None
     try:
-        data = json.loads(sys.stdin.read() or "{}")
-        return data.get("cwd") if isinstance(data, dict) else None
+        data = json.loads(box[0] or "{}")
     except ValueError:
         return None
+    cwd = data.get("cwd") if isinstance(data, dict) else None
+    return cwd if isinstance(cwd, str) and cwd else None
+
+
+def folder_name(path):
+    parts = [p for p in re.split(r"[\\/]", path) if p]
+    return parts[-1] if parts else path
 
 
 def main(argv):
     if "-h" in argv or "--help" in argv:
         print(__doc__.strip())
-        return
+        return 0
     if "--version" in argv:
         print(__version__)
-        return
+        return 0
 
     forced, seconds, args, it = False, None, [], iter(argv)
     for a in it:
         if a == "--force":
             forced = True
-        elif a in ("--auto-close", "--set-auto-close") or a.startswith(("--auto-close=", "--set-auto-close=")):
-            value = clamp(a.split("=", 1)[1] if "=" in a else next(it, "0"))
+        elif a in ("--seconds", "--set-seconds") or a.startswith(("--seconds=", "--set-seconds=")):
+            raw = a.split("=", 1)[1] if "=" in a else next(it, "")
+            if not (raw.isascii() and raw.isdigit()):
+                print(f"done-alarm: {a.split('=')[0]} needs a number from 0 to {MAX_SECONDS}", file=sys.stderr)
+                return 2
             if a.startswith("--set-"):
-                save_seconds(value)
-                print(f"auto-close saved: {value or 'never'}")
-                return
-            seconds = value
+                save_seconds(int(raw))
+                print(f"ring time saved: {clamp(raw) or 'until stopped'}" + (" s" if clamp(raw) else ""))
+                return 0
+            seconds = clamp(raw)
         else:
             args.append(a)
 
     if env("MUTE", "0") == "1":
-        return
+        return 0
+    saved = load_seconds()
     if seconds is None:
-        seconds = clamp(env("AUTOCLOSE", "")) if env("AUTOCLOSE", "").isdigit() else load_seconds()
+        seconds = saved
 
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
@@ -311,16 +413,15 @@ def main(argv):
     stamp = os.path.join(CACHE, "last")
     try:
         if not forced and time.time() - os.path.getmtime(stamp) < DEBOUNCE:
-            return
+            return 0
     except OSError:
         pass
     open(stamp, "w").close()
 
     if args:
-        msg = " ".join(args)
+        msg = " ".join(args)[:MAX_MESSAGE]
     else:
-        cwd = read_stdin_cwd() or os.getcwd()
-        name = os.path.basename(cwd.rstrip("/\\")) or cwd
+        name = folder_name(read_stdin_cwd() or os.getcwd())[:MAX_MESSAGE]
         msg = f"{name}  -  {time.strftime('%H:%M')}"
 
     wav = os.path.join(CACHE, f"beep_{int(FREQ)}_{int(VOLUME * 100)}.wav")
@@ -330,18 +431,20 @@ def main(argv):
     if is_wsl():
         def winpath(p):
             return subprocess.run(["wslpath", "-w", p], capture_output=True, text=True).stdout.strip()
-        ring_windows(winpath(wav), msg, winpath(CONFIG), seconds)
+        ring_windows(winpath(wav), msg, winpath(CONFIG), seconds, saved)
     elif platform.system() == "Windows":
-        ring_windows(wav, msg, CONFIG, seconds)
+        ring_windows(wav, msg, CONFIG, seconds, saved)
     elif platform.system() == "Darwin":
-        ring_macos(wav, msg, seconds)
+        ring_macos(wav, msg, seconds, saved)
     else:
-        ring_linux(wav, msg, seconds)
+        ring_linux(wav, msg, seconds, saved)
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1:])
+        code = main(sys.argv[1:])
     except Exception as e:  # an alarm should never fail the command that called it
         print(f"done-alarm: {e}", file=sys.stderr)
-    sys.exit(0)
+        code = 0
+    sys.exit(code)
