@@ -20,7 +20,7 @@ send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, re, shlex, shutil, struct, subprocess, sys, threading, time, wave
 
-__version__ = "2.0.4"
+__version__ = "2.0.5"
 
 DEFAULT_SECONDS = 5
 MAX_SECONDS = 60
@@ -300,13 +300,16 @@ def ring_windows(wav, msg, cfg, seconds, saved):
 # popup waits in the foreground; closing the popup stops the sound.
 SCRIPT = (
     'out=$(mktemp); '
-    '( end=$((SECONDS+DA_SEC)); while [ $SECONDS -lt $end ]; do "$1" "$2"; done ) & P=$!; '
+    'stop_sound() { kill -STOP $P 2>/dev/null; pkill -P $P 2>/dev/null; kill -KILL $P 2>/dev/null; }; '
+    # the sound loops until a separate timer stops it after exactly DA_SEC seconds
+    # (bash's $SECONDS counts whole seconds, which cut the ring short by up to 1 s)
+    '( while :; do "$1" "$2"; done ) & P=$!; '
+    '( sleep "$DA_SEC"; stop_sound ) & T=$!; '
     'shift 2; '
     '%s >"$out"; rc=$?; '
     # a popup that returns at once, or failed to open (no display): let the sound finish
-    'if [ "$DA_WAIT" = 1 ] || [ $rc -gt 1 ]; then while kill -0 $P 2>/dev/null; do sleep 0.2; done; fi; '
-    # freeze the loop first so it cannot start another player while we stop it
-    'kill -STOP $P 2>/dev/null; pkill -P $P 2>/dev/null; kill -KILL $P 2>/dev/null; '
+    'if [ "$DA_WAIT" = 1 ] || [ $rc -gt 1 ]; then wait $P; fi; '
+    'pkill -P $T 2>/dev/null; kill $T 2>/dev/null; stop_sound; '
     # the settings button asks for a new ring time and saves it
     'if [ -n "$DA_SETTINGS" ] && grep -qF -- "$DA_SETTINGS" "$out"; then '
     '  n=$(%s); n=$(printf %%s "$n" | tr -d "[:space:]"); '
