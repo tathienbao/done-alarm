@@ -5,6 +5,7 @@ without one: the PowerShell script is parsed, the AppleScript is compiled,
 and the bash script runs for real with fake popup and player commands.
 """
 import base64, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest, wave
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -79,6 +80,43 @@ class CoreTests(Base):
 
 def find_powershell():
     return shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+
+
+class DetachTests(Base):
+    """detach() is replaced by Capture elsewhere; these call the real one with Popen faked."""
+
+    DETACHED_PROCESS, CREATE_NO_WINDOW, BREAKAWAY = 0x00000008, 0x08000000, 0x01000000
+
+    def run_detach(self, os_name, refuse_breakaway=False):
+        calls = []
+
+        def fake_popen(cmd, **kw):
+            calls.append(kw)
+            if refuse_breakaway and kw.get("creationflags", 0) & self.BREAKAWAY:
+                raise PermissionError("job forbids breakaway")
+
+        with mock.patch.object(da.os, "name", os_name), mock.patch.object(da.subprocess, "Popen", fake_popen):
+            self._detach(["powershell.exe"])
+        return calls
+
+    def test_windows_never_uses_detached_process(self):
+        # with no console at all, native powershell.exe exits before running the script
+        flags = self.run_detach("nt")[-1]["creationflags"]
+        self.assertFalse(flags & self.DETACHED_PROCESS)
+        self.assertTrue(flags & self.CREATE_NO_WINDOW)
+        self.assertTrue(flags & self.BREAKAWAY)
+
+    def test_windows_retries_inside_the_job_when_breakaway_is_refused(self):
+        calls = self.run_detach("nt", refuse_breakaway=True)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(calls[1]["creationflags"] & (self.BREAKAWAY | self.DETACHED_PROCESS))
+        self.assertTrue(calls[1]["creationflags"] & self.CREATE_NO_WINDOW)
+
+    def test_wsl_and_posix_start_a_new_session(self):
+        calls = self.run_detach("posix")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["start_new_session"])
+        self.assertNotIn("creationflags", calls[0])
 
 
 class WindowsScriptTests(Base):
