@@ -119,11 +119,19 @@ def is_wsl():
 
 def detach(cmd, env_=None):
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env_)
-    if os.name == "nt":
-        kw["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    else:
+    if os.name != "nt":
         kw["start_new_session"] = True
-    subprocess.Popen(cmd, **kw)
+        subprocess.Popen(cmd, **kw)
+        return
+    # CREATE_NO_WINDOW, not DETACHED_PROCESS: started from native Windows with no
+    # console at all, powershell.exe exits before running a line of the script.
+    detached = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    # A caller that runs us inside a kill-on-close job would kill the popup when we
+    # exit, unless it leaves the job; a job that forbids breakaway raises OSError.
+    try:
+        subprocess.Popen(cmd, creationflags=detached | 0x01000000, **kw)  # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:
+        subprocess.Popen(cmd, creationflags=detached, **kw)
 
 
 def b64(text):
