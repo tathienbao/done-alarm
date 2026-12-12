@@ -12,6 +12,8 @@ window.
 - Separate **Stop alarm** and **Close** buttons, so you can silence it and still
   change settings
 - Ring time (0 to 60 seconds) set from the popup and remembered for the next alarms
+- Pick the sound: the built-in beep or any of the system's own sounds (Windows'
+  Alarm01 to 10, chimes, Ring01..., macOS' Glass, Ping..., freedesktop's sounds on Linux)
 - Returns immediately; the alarm runs in the background
 
 ## Requirements
@@ -94,6 +96,7 @@ tail --pid=12345 -f /dev/null; done-alarm "Process 12345 ended"   # Linux/WSL: w
 | **Stop alarm** | Silences this alarm. The window stays open. |
 | **Close** (or Esc) | Silences and closes the window. |
 | **Ring for (seconds)** | How long the next alarms ring: 1 to 60, or 0 = until you stop it (at most 5 minutes). Default 5. Saved as soon as you change it, with no save button: the line below turns green and reads "Saved. Next alarms ring for N s." It never changes the alarm that is ringing now. |
+| **Sound** (Windows, WSL) | `beep` or one of the sounds in `C:\Windows\Media`. Picking one plays it at once (in place of the ringing sound, or once if the alarm was stopped) and saves it for the next alarms. |
 
 When the ring time runs out the sound stops and the window stays, so you can
 still read it and change the setting. A new alarm replaces the previous window
@@ -101,15 +104,26 @@ still read it and change the setting. A new alarm replaces the previous window
 
 On macOS and Linux the popup is a system dialog with **Close** and
 **Ring time...**; the second one stops the sound and asks for the new number.
+The sound is chosen from the command line there (`--set-sound`).
 
-The setting is stored in `~/.config/done-alarm/config.json`
+The settings are stored in `~/.config/done-alarm/config.json`
 (`%APPDATA%\done-alarm\config.json` on Windows). From the command line:
 
 ```sh
 done-alarm --set-seconds 10    # save 10 seconds for the next alarms
 done-alarm --set-seconds 0     # ring until stopped (max 5 minutes)
 done-alarm --seconds 20        # this alarm only
+done-alarm --list-sounds       # the sounds you can pick; * marks the saved one
+done-alarm --set-sound chimes  # save a sound for the next alarms
+done-alarm --set-sound beep    # back to the built-in beep
+done-alarm --sound Alarm03     # this alarm only
 ```
+
+The sounds are the files of the system's own sound folder that its player can
+loop: `C:\Windows\Media\*.wav` on Windows and WSL, `/System/Library/Sounds/*.aiff`
+on macOS, `/usr/share/sounds/freedesktop/stereo` on Linux (`.oga` needs `paplay`
+or `pw-play`; with `aplay` only `.wav`). If a saved sound is gone, the alarm
+plays the beep and says so on stderr.
 
 ### Options
 
@@ -117,6 +131,9 @@ done-alarm --seconds 20        # this alarm only
 |---|---|
 | `--seconds N` | Ring for N seconds this time (0 to 60; 0 = until stopped) |
 | `--set-seconds N` | Save N as the ring time and exit |
+| `--sound NAME` | Play NAME this time |
+| `--set-sound NAME` | Save NAME as the sound and exit |
+| `--list-sounds` | List the sounds and exit |
 | `--force` | Ring even if it rang less than 15 seconds ago |
 | `--version`, `--help` | |
 
@@ -125,7 +142,7 @@ done-alarm --seconds 20        # this alarm only
 | Variable | Default | Meaning |
 |---|---|---|
 | `DONE_ALARM_VOLUME` | `0.25` | Loudness, 0 to 1 |
-| `DONE_ALARM_FREQ` | `4096` | Pitch in Hz; try `2800` for a softer tone |
+| `DONE_ALARM_FREQ` | `4096` | Pitch of the beep in Hz; try `2800` for a softer tone |
 | `DONE_ALARM_RING_LIMIT` | `300` | Seconds it rings when the ring time is 0 |
 | `DONE_ALARM_DEBOUNCE` | `15` | Seconds in which repeated calls ring only once |
 | `DONE_ALARM_MUTE` | `0` | `1` silences it completely |
@@ -139,6 +156,9 @@ done-alarm --seconds 20        # this alarm only
 | `DONE_ALARM_UNTIL_TEXT` | `until stopped` | |
 | `DONE_ALARM_SAVE_FAILED_TEXT` | `Could not save the setting.` | |
 | `DONE_ALARM_SETTINGS_BUTTON` | `Ring time...` | macOS and Linux only |
+| `DONE_ALARM_SOUND_LABEL` | `Sound:` | Windows and WSL |
+| `DONE_ALARM_SOUND_SAVED_TEXT` | `Saved. Next alarms play {s}.` | Windows and WSL |
+| `DONE_ALARM_CONFIG` | see above | Path of config.json |
 
 The ring time is not an environment variable on purpose: it is set in the
 popup or with `--set-seconds`, and nothing silently overrides it.
@@ -164,7 +184,7 @@ often run without your shell's PATH.
 | WSL: no popup, no sound | Run the `powershell.exe ... "echo ok"` check above; if it fails, interop is off (`[interop] enabled=true` in `/etc/wsl.conf`, then `wsl --shutdown` from Windows) |
 | Linux: popup but no sound | Install a player (`pulseaudio-utils` or `alsa-utils`) |
 | Linux: sound but no popup | Install `zenity` |
-| Too loud or too shrill | `DONE_ALARM_VOLUME=0.15`, `DONE_ALARM_FREQ=2800` |
+| Too loud or too shrill | Pick another sound (`--list-sounds`), or `DONE_ALARM_VOLUME=0.15`, `DONE_ALARM_FREQ=2800` for the beep |
 
 ## Tests
 

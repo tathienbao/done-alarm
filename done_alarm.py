@@ -13,6 +13,9 @@ next alarms. Works on Windows, WSL, macOS and Linux.
 Options:
     --seconds N       ring for N seconds this time (0 = until stopped, max 5 min)
     --set-seconds N   save N as the ring time for the next alarms and exit
+    --sound NAME      play NAME this time (see --list-sounds)
+    --set-sound NAME  save NAME as the sound for the next alarms and exit
+    --list-sounds     list the sounds: the built-in beep and the system's own
     --force           ring even if it rang a moment ago
 
 When stdin carries a JSON object with a "cwd" field (as many tool hooks
@@ -20,7 +23,7 @@ send), the folder name is shown in the popup.
 """
 import base64, json, math, os, platform, re, shlex, shutil, struct, subprocess, sys, threading, time, wave
 
-__version__ = "2.0.5"
+__version__ = "2.1.0"
 
 DEFAULT_SECONDS = 5
 MAX_SECONDS = 60
@@ -53,33 +56,56 @@ SAVED_TEXT = env("SAVED_TEXT", "Saved. Next alarms ring for {n}.")
 UNTIL_TEXT = env("UNTIL_TEXT", "until stopped")
 SAVE_FAILED = env("SAVE_FAILED_TEXT", "Could not save the setting.")
 SETTINGS_LABEL = env("SETTINGS_BUTTON", "Ring time...")
+SOUND_LABEL = env("SOUND_LABEL", "Sound:")
+SOUND_SAVED_TEXT = env("SOUND_SAVED_TEXT", "Saved. Next alarms play {s}.")
 
 CACHE = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.cache"),
     "done-alarm")
-CONFIG = os.path.join(
+CONFIG = env("CONFIG", os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.environ.get("APPDATA") or os.path.expanduser("~/.config"),
-    "done-alarm", "config.json")
+    "done-alarm", "config.json"))
+BUILTIN_SOUND = "beep"
 
 
 def clamp(value):
     return max(0, min(MAX_SECONDS, int(value)))
 
 
-def load_seconds():
+def load_config():
     try:
         with open(CONFIG, encoding="utf-8") as fh:
-            return clamp(json.load(fh)["ring_seconds"])
-    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_seconds():
+    try:
+        return clamp(load_config()["ring_seconds"])
+    except (ValueError, TypeError, KeyError, OverflowError):
         return DEFAULT_SECONDS
 
 
-def save_seconds(n):
+def load_sound():
+    name = load_config().get("sound")
+    return name if isinstance(name, str) and name else BUILTIN_SOUND
+
+
+def save_setting(key, value):
+    """Changes one key and keeps the others, so saving the ring time never drops the sound."""
+    data = load_config()
+    data[key] = value
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     tmp = CONFIG + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"ring_seconds": clamp(n)}, fh)
+        json.dump(data, fh)
     os.replace(tmp, CONFIG)
+
+
+def save_seconds(n):
+    save_setting("ring_seconds", clamp(n))
 
 
 def make_wav(path):
@@ -117,6 +143,44 @@ def is_wsl():
     return "microsoft" in platform.uname().release.lower() or bool(os.environ.get("WSL_DISTRO_NAME"))
 
 
+def sound_dir():
+    """Where the system keeps its own sounds; the alarm offers them beside the beep."""
+    if is_wsl():
+        return "/mnt/c/Windows/Media"
+    system = platform.system()
+    if system == "Windows":
+        return os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Media")
+    if system == "Darwin":
+        return "/System/Library/Sounds"
+    return "/usr/share/sounds/freedesktop/stereo"
+
+
+def sound_exts():
+    """The formats the player on this platform can loop."""
+    if is_wsl() or platform.system() == "Windows":
+        return (".wav",)  # System.Media.SoundPlayer plays WAV only
+    if platform.system() == "Darwin":
+        return (".aiff",)
+    if shutil.which("paplay") or shutil.which("pw-play"):
+        return (".oga", ".ogg", ".wav")
+    return (".wav",)  # aplay
+
+
+def system_sounds():
+    """{name: path} of the system's sounds, sorted by name; empty when the folder is missing."""
+    folder, exts = sound_dir(), sound_exts()
+    try:
+        files = os.listdir(folder)
+    except OSError:
+        return {}
+    found = {}
+    for f in sorted(files, key=str.lower):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() in exts and stem.lower() != BUILTIN_SOUND:
+            found.setdefault(stem, os.path.join(folder, f))
+    return found
+
+
 def detach(cmd, env_=None):
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env_)
     if os.name != "nt":
@@ -146,6 +210,14 @@ function D([string]$s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64St
 $cfg = D '__CFG__'
 $wav = Join-Path $env:TEMP ('done-alarm-' + [IO.Path]::GetFileName((D '__WAV__')))
 if (-not (Test-Path -LiteralPath $wav)) { Copy-Item -LiteralPath (D '__WAV__') -Destination $wav -Force }
+# the system's own sounds, offered beside the beep; all of them are WAV files
+$soundDir = D '__SOUNDDIR__'
+# listed here rather than passed in, so the command line stays short (CreateProcess: 32767)
+$soundNames = @('beep') + @(Get-ChildItem -LiteralPath $soundDir -Filter '*.wav' |
+    Sort-Object Name | ForEach-Object { $_.BaseName } | Where-Object { $_ -ne 'beep' })
+function Sound-Path([string]$name) {
+    if ($name -eq 'beep') { $wav } else { Join-Path $soundDir ($name + '.wav') }
+}
 
 # one popup at a time: a newer alarm writes its id here and older popups close.
 # Shared read/write access, so a popup reading the file never blocks a new one writing it.
@@ -170,8 +242,9 @@ function Read-Id {
     } catch { '' }
 }
 
-$player = New-Object System.Media.SoundPlayer $wav
-$player.PlayLooping()
+$script:player = New-Object System.Media.SoundPlayer (Sound-Path (D '__PLAY__'))
+$script:player.PlayLooping()
+$script:ringing = $true
 
 $f = New-Object System.Windows.Forms.Form
 $f.Text = 'done-alarm'
@@ -179,7 +252,7 @@ $f.TopMost = $true
 $f.StartPosition = 'CenterScreen'
 $f.FormBorderStyle = 'FixedDialog'
 $f.MinimizeBox = $false; $f.MaximizeBox = $false
-$f.ClientSize = New-Object System.Drawing.Size(460, 230)
+$f.ClientSize = New-Object System.Drawing.Size(460, 268)
 $f.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 27)
 $font = New-Object System.Drawing.Font('Segoe UI', 10)
 
@@ -203,12 +276,27 @@ $num.Value = __SAVED__
 $num.Font = $font
 $num.SetBounds(360, 107, 80, 26)
 
+$sl = New-Object System.Windows.Forms.Label
+$sl.Text = D '__SOUNDLABEL__'
+$sl.ForeColor = [System.Drawing.Color]::FromArgb(220, 220, 225)
+$sl.Font = $font
+$sl.UseMnemonic = $false
+$sl.SetBounds(20, 145, 150, 24)
+
+$pick = New-Object System.Windows.Forms.ComboBox
+$pick.DropDownStyle = 'DropDownList'
+$pick.Font = $font
+$pick.SetBounds(200, 142, 240, 26)
+[void]$pick.Items.AddRange([object[]]$soundNames)
+$savedSound = D '__SAVEDSOUND__'
+$pick.SelectedItem = if ($soundNames -contains $savedSound) { $savedSound } else { 'beep' }
+
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text = D '__HINT__'
 $hint.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 150)
 $hint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $hint.UseMnemonic = $false
-$hint.SetBounds(20, 136, 420, 20)
+$hint.SetBounds(20, 176, 420, 20)
 
 function New-Btn($text, $x, $r, $g, $b) {
     $btn = New-Object System.Windows.Forms.Button
@@ -218,30 +306,51 @@ function New-Btn($text, $x, $r, $g, $b) {
     $btn.ForeColor = [System.Drawing.Color]::White
     $btn.FlatStyle = 'Flat'
     $btn.UseMnemonic = $false
-    $btn.SetBounds($x, 172, 200, 42)
+    $btn.SetBounds($x, 210, 200, 42)
     $btn
 }
 $stop = New-Btn (D '__STOP__') 20 196 52 52
 $close = New-Btn (D '__CLOSE__') 240 63 63 70
 
 function Silence {
-    $player.Stop()
+    $script:player.Stop()
+    $script:ringing = $false
     $ring.Stop()
     $stop.Enabled = $false
     $stop.Text = D '__STOPPED__'
     $stop.BackColor = [System.Drawing.Color]::FromArgb(63, 63, 70)
 }
 # save only what the user changed in this popup, so closing an old popup
-# never overwrites a newer setting
+# never overwrites a newer setting; keys this popup did not touch are kept
 $script:dirty = $false
-function Save {
-    if (-not $script:dirty) { return }
+$script:soundDirty = $false
+function Read-Config {
+    $data = @{}
+    try {
+        $old = [IO.File]::ReadAllText($cfg) | ConvertFrom-Json
+        if ($old -is [Management.Automation.PSCustomObject]) {
+            $old.PSObject.Properties | ForEach-Object { $data[$_.Name] = $_.Value }
+        }
+    } catch { }  # missing or broken: start from an empty config, as done_alarm.py does
+    $data
+}
+function Save([string]$changed) {
+    if (-not ($script:dirty -or $script:soundDirty)) { return }
     # reading Value also commits a number that is still being typed
     $v = [int]$num.Value
+    $s = [string]$pick.SelectedItem
     try {
-        [IO.File]::WriteAllText($cfg, '{"ring_seconds": ' + $v + '}')
-        $n = if ($v -eq 0) { D '__UNTIL__' } else { "$v s" }
-        $hint.Text = (D '__SAVEDTEXT__').Replace('{n}', $n)
+        $data = Read-Config
+        if ($script:dirty) { $data['ring_seconds'] = $v }
+        if ($script:soundDirty) { $data['sound'] = $s }
+        [IO.File]::WriteAllText($cfg, ($data | ConvertTo-Json -Compress))
+        # the line under the controls confirms what was just changed
+        if ($changed -eq 'sound') {
+            $hint.Text = (D '__SOUNDSAVEDTEXT__').Replace('{s}', $s)
+        } elseif ($changed -eq 'ring') {
+            $n = if ($v -eq 0) { D '__UNTIL__' } else { "$v s" }
+            $hint.Text = (D '__SAVEDTEXT__').Replace('{n}', $n)
+        }
         $hint.ForeColor = [System.Drawing.Color]::FromArgb(110, 200, 120)
     } catch {
         $hint.Text = D '__SAVEFAILED__'
@@ -253,8 +362,8 @@ $stop.Add_Click({ Silence })
 $close.Add_Click({ $f.Close() })
 # no AcceptButton: Enter in the number box must only commit the number
 $f.CancelButton = $close
-$f.Controls.AddRange(@($l, $rl, $num, $hint, $stop, $close))
-$stop.TabIndex = 0; $close.TabIndex = 1; $num.TabIndex = 2
+$f.Controls.AddRange(@($l, $rl, $num, $sl, $pick, $hint, $stop, $close))
+$stop.TabIndex = 0; $close.TabIndex = 1; $num.TabIndex = 2; $pick.TabIndex = 3
 $f.ActiveControl = $stop
 
 # how long this alarm rings; changing the number only affects the next alarms
@@ -271,16 +380,30 @@ $watch.Add_Tick({
 })
 $watch.Start()
 
-$num.Add_ValueChanged({ $script:dirty = $true; Save })
+$num.Add_ValueChanged({ $script:dirty = $true; Save 'ring' })
+# picking a sound plays it: in place of the ringing one, or once as a preview
+$pick.Add_SelectedIndexChanged({
+    $script:soundDirty = $true
+    $script:player.Stop()
+    $script:player = New-Object System.Media.SoundPlayer (Sound-Path ([string]$pick.SelectedItem))
+    if ($script:ringing) { $script:player.PlayLooping() } else { $script:player.Play() }
+    Save 'sound'
+})
 $num.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.SuppressKeyPress = $true } })
 $f.Add_Shown({ $f.Activate() })
-$f.Add_FormClosing({ $player.Stop(); Save })
+$f.Add_FormClosing({ $script:player.Stop(); Save })
 [void]$f.ShowDialog()
 '''
 
 
-def ring_windows(wav, msg, cfg, seconds, saved):
+def ring_windows(wav, msg, cfg, seconds, saved, play, sound_folder, saved_sound):
+    """wav is the built-in beep; play names the sound to ring now, saved_sound the one saved."""
     ps = (PS_TEMPLATE.replace("__WAV__", b64(wav))
+          .replace("__PLAY__", b64(play))
+          .replace("__SOUNDDIR__", b64(sound_folder))
+          .replace("__SAVEDSOUND__", b64(saved_sound))
+          .replace("__SOUNDLABEL__", b64(SOUND_LABEL))
+          .replace("__SOUNDSAVEDTEXT__", b64(SOUND_SAVED_TEXT))
           .replace("__CFG__", b64(cfg))
           .replace("__TITLE__", b64(TITLE))
           .replace("__MSG__", b64(msg))
@@ -324,7 +447,7 @@ SCRIPT = (
     # whole numbers only ("1.5" is rejected, not read as 15); 10# keeps "08" from being octal
     '  case "$n" in ""|*[!0-9]*) n="" ;; esac; '
     '  if [ -n "$n" ] && [ ${#n} -le 3 ] && [ $((10#$n)) -le %d ]; then '
-    '    mkdir -p "$(dirname "$DA_CFG")" && printf \'{"ring_seconds": %%d}\\n\' "$((10#$n))" >"$DA_CFG"; '
+    '    "$DA_PY" "$DA_SELF" --set-seconds "$((10#$n))" >/dev/null; '
     '  fi; '
     'fi; '
     'rm -f "$out"; true')
@@ -337,8 +460,9 @@ def run_with_sound(player, wav, seconds, saved, popup, *popup_args, blocking=Tru
         player, wav = "sleep", "1"
     script = SCRIPT % (popup, picker, MAX_SECONDS)
     env_ = dict(os.environ, DA_SEC=str(seconds or RING_LIMIT), DA_SAVED=str(saved),
-                DA_WAIT="0" if blocking else "1", DA_CFG=CONFIG, DA_SETTINGS=settings,
-                DA_PROMPT=RING_LABEL)
+                DA_WAIT="0" if blocking else "1", DA_SETTINGS=settings, DA_PROMPT=RING_LABEL,
+                # the picker saves by calling this script back, so other keys survive
+                DA_PY=sys.executable, DA_SELF=os.path.abspath(__file__), DONE_ALARM_CONFIG=CONFIG)
     detach(["/bin/bash", "-c", script, "done-alarm", player, wav, *popup_args], env_)
 
 
@@ -425,10 +549,26 @@ def main(argv):
         print(__version__)
         return 0
 
-    forced, seconds, args, it = False, None, [], iter(argv)
+    if "--list-sounds" in argv:
+        current = load_sound()
+        for name in [BUILTIN_SOUND, *system_sounds()]:
+            print(("* " if name == current else "  ") + name)
+        return 0
+
+    forced, seconds, sound, args, it = False, None, None, [], iter(argv)
     for a in it:
         if a == "--force":
             forced = True
+        elif a in ("--sound", "--set-sound") or a.startswith(("--sound=", "--set-sound=")):
+            name = a.split("=", 1)[1] if "=" in a else next(it, "")
+            if name != BUILTIN_SOUND and name not in system_sounds():
+                print(f"done-alarm: no sound named {name!r}; see --list-sounds", file=sys.stderr)
+                return 2
+            if a.startswith("--set-"):
+                save_setting("sound", name)
+                print(f"sound saved: {name}")
+                return 0
+            sound = name
         elif a in ("--seconds", "--set-seconds") or a.startswith(("--seconds=", "--set-seconds=")):
             raw = a.split("=", 1)[1] if "=" in a else next(it, "")
             if not (raw.isascii() and raw.isdigit()):
@@ -447,6 +587,13 @@ def main(argv):
     saved = load_seconds()
     if seconds is None:
         seconds = saved
+    saved_sound = load_sound()
+    sounds = system_sounds()
+    play = sound or saved_sound
+    if play != BUILTIN_SOUND and play not in sounds:
+        # the saved sound was deleted or the config moved to another system
+        print(f"done-alarm: sound {play!r} not found, playing the beep", file=sys.stderr)
+        play = BUILTIN_SOUND
 
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
@@ -472,16 +619,17 @@ def main(argv):
     if not os.path.exists(wav):
         make_wav(wav)
 
-    if is_wsl():
+    if is_wsl() or platform.system() == "Windows":
         def winpath(p):
+            if not is_wsl():
+                return p
             return subprocess.run(["wslpath", "-w", p], capture_output=True, text=True).stdout.strip()
-        ring_windows(winpath(wav), msg, winpath(CONFIG), seconds, saved)
-    elif platform.system() == "Windows":
-        ring_windows(wav, msg, CONFIG, seconds, saved)
+        ring_windows(winpath(wav), msg, winpath(CONFIG), seconds, saved,
+                     play, winpath(sound_dir()), saved_sound)
     elif platform.system() == "Darwin":
-        ring_macos(wav, msg, seconds, saved)
+        ring_macos(sounds.get(play, wav), msg, seconds, saved)
     else:
-        ring_linux(wav, msg, seconds, saved)
+        ring_linux(sounds.get(play, wav), msg, seconds, saved)
     return 0
 
 

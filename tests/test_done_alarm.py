@@ -5,6 +5,7 @@ without one: the PowerShell script is parsed, the AppleScript is compiled,
 and the bash script runs for real with fake popup and player commands.
 """
 import base64, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest, wave
+import io
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -82,6 +83,54 @@ def find_powershell():
     return shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
 
 
+class SoundTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.media = os.path.join(self.tmp, "Media")
+        os.makedirs(self.media)
+        for f in ("Alarm01.wav", "chimes.WAV", "notes.txt", "beep.wav", "tada.wav"):
+            open(os.path.join(self.media, f), "w").close()
+        for name, value in (("sound_dir", lambda: self.media), ("sound_exts", lambda: (".wav",))):
+            self.addCleanup(setattr, da, name, getattr(da, name))
+            setattr(da, name, value)
+
+    def test_system_sounds_lists_playable_files_by_name(self):
+        sounds = da.system_sounds()
+        # "beep" is the built-in one, so a system file of that name is not offered
+        self.assertEqual(list(sounds), ["Alarm01", "chimes", "tada"])
+        self.assertEqual(sounds["chimes"], os.path.join(self.media, "chimes.WAV"))
+
+    def test_missing_folder_means_no_system_sounds(self):
+        da.sound_dir = lambda: os.path.join(self.tmp, "nowhere")
+        self.assertEqual(da.system_sounds(), {})
+
+    def test_default_sound_is_the_beep(self):
+        self.assertEqual(da.load_sound(), "beep")
+        os.makedirs(os.path.dirname(da.CONFIG))
+        with open(da.CONFIG, "w") as fh:
+            json.dump({"sound": 7}, fh)
+        self.assertEqual(da.load_sound(), "beep")
+
+    def test_saving_one_setting_keeps_the_other(self):
+        self.assertEqual(da.main(["--set-sound", "chimes"]), 0)
+        self.assertEqual(da.main(["--set-seconds", "9"]), 0)
+        self.assertEqual((da.load_sound(), da.load_seconds()), ("chimes", 9))
+        self.assertEqual(da.main(["--set-sound=tada"]), 0)
+        self.assertEqual((da.load_sound(), da.load_seconds()), ("tada", 9))
+
+    def test_unknown_sound_is_refused(self):
+        self.assertEqual(da.main(["--set-sound", "nope"]), 2)
+        self.assertEqual(da.main(["--sound", "nope"]), 2)
+        self.assertFalse(os.path.exists(da.CONFIG))
+
+    def test_list_sounds_marks_the_saved_one(self):
+        da.save_setting("sound", "chimes")
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            self.assertEqual(da.main(["--list-sounds"]), 0)
+        self.assertEqual(out.getvalue().splitlines(), ["  beep", "  Alarm01", "* chimes", "  tada"])
+
+
 class DetachTests(Base):
     """detach() is replaced by Capture elsewhere; these call the real one with Popen faked."""
 
@@ -121,7 +170,8 @@ class DetachTests(Base):
 
 class WindowsScriptTests(Base):
     def script(self, msg="hello", seconds=5, saved=5):
-        da.ring_windows("C:\\tmp\\beep.wav", msg, "C:\\tmp\\config.json", seconds, saved)
+        da.ring_windows("C:\\tmp\\beep.wav", msg, "C:\\tmp\\config.json", seconds, saved,
+                        "Alarm01", "C:\\Windows\\Media", "chimes")
         return base64.b64decode(self.capture.cmd[-1]).decode("utf-16-le")
 
     def test_all_placeholders_filled(self):
@@ -131,6 +181,18 @@ class WindowsScriptTests(Base):
         ps = self.script(msg=NASTY)
         for piece in ("PWNED", "calc", LQ, "R&D"):
             self.assertNotIn(piece, ps)
+
+    def test_sound_names_arrive_base64_encoded(self):
+        ps = self.script()
+        for name in ("Alarm01", "chimes", "C:\\Windows\\Media"):
+            self.assertNotIn(name, ps)
+            self.assertIn(base64.b64encode(name.encode()).decode(), ps)
+
+    def test_command_line_fits_the_longest_message(self):
+        # CreateProcess takes at most 32767 characters, and the script grows with every feature
+        da.ring_windows("C:\\x\\beep.wav", "\U0001F600" * da.MAX_MESSAGE, "C:\\x\\config.json", 5, 5,
+                        "Windows Notify System Generic", "C:\\Windows\\Media", "Windows Notify Calendar")
+        self.assertLess(sum(len(part) + 3 for part in self.capture.cmd), 32767)
 
     def test_zero_means_ring_limit(self):
         self.assertIn("$ring.Interval = %d * 1000" % da.RING_LIMIT, self.script(seconds=0))
@@ -226,6 +288,14 @@ class PosixScriptTests(Base):
             self.run_captured(PICK=pick)
             saved = da.load_seconds() if os.path.exists(da.CONFIG) else None
             self.assertEqual(saved, expected, repr(pick))
+
+    def test_picker_keeps_the_saved_sound(self):
+        self.fake("zenity", 'case "$*" in *--scale*) printf "%s" "$PICK" ;; *) echo "$DA_SETTINGS"; exit 1 ;; esac')
+        self.only("zenity")
+        da.save_setting("sound", "chimes")
+        da.ring_linux("/x.wav", "m", 1, 5)
+        self.run_captured(PICK="8")
+        self.assertEqual(da.load_config(), {"sound": "chimes", "ring_seconds": 8})
 
     def test_macos_flow_with_fakes(self):
         self.fake("osascript",
