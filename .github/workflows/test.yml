@@ -20,6 +20,8 @@ jobs:
         if: runner.os != 'Windows'
         run: /bin/bash --version | head -1
       - name: Unit and script tests
+        # a hung popup script should fail the run in minutes, with its log kept
+        timeout-minutes: 5
         run: python -m unittest discover -s tests -v
       - name: CLI smoke test
         shell: bash
